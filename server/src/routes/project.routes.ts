@@ -7,6 +7,8 @@ import {
 } from '../services/db.service';
 import { readFile } from '../services/drive.service';
 import { generateWithGemini } from '../services/gemini.service';
+import { indexDocument, removeFromIndex, getIndexStats } from '../services/vector.service';
+import { chatWithVectorContext } from '../services/notebook.service';
 
 const router = Router();
 
@@ -34,29 +36,46 @@ router.delete('/:id', (req, res) => {
   res.json({ success: true });
 });
 
-// ─── PROJECT FILES ───────────────────────────────────────
 router.post('/:id/files', async (req: Request, res: Response) => {
   const { fileId, fileName, mimeType } = req.body;
   if (!fileId || !fileName) return res.status(400).json({ error: 'fileId and fileName required' });
 
   addFileToProject(req.params.id, fileId, fileName, mimeType);
 
-  // Dosyayı tara ve özetini kaydet (1 kez)
   try {
     const content = await readFile(fileId);
+
+    // 1. Özet üret (mevcut)
     const summary = await generateWithGemini(
-      `Aşağıdaki dosyayı analiz et ve kapsamlı bir özet çıkar. Bu özet daha sonra soru-cevap için kullanılacak, bu yüzden dosyadaki tüm önemli bilgileri, kavramları, verileri ve detayları içermeli.\n\nDosya: ${fileName}\n\nİçerik:\n${content.substring(0, 15000)}\n\nKapsamlı özet:`
+      `Aşağıdaki dosyayı analiz et ve kapsamlı bir özet çıkar.\n\nDosya: ${fileName}\n\nİçerik:\n${content.substring(0, 15000)}\n\nKapsamlı özet:`
     );
     saveFileSummary(req.params.id, fileId, summary);
-    res.json({ success: true, message: 'Dosya tarandı ve özeti kaydedildi', summaryLength: summary.length });
+
+    // 2. Vektör indexle (YENİ)
+    const chunkCount = indexDocument(req.params.id, fileId, fileName, content);
+
+    res.json({
+      success: true,
+      message: 'Dosya tarandı, özetlendi ve indexlendi',
+      summaryLength: summary.length,
+      chunkCount,
+    });
   } catch (err: any) {
-    res.json({ success: true, message: 'Dosya eklendi (özet alınamadı)', error: err.message });
+    res.json({ success: true, message: 'Dosya eklendi (işlem hatası)', error: err.message });
   }
 });
 
+// Dosya kaldır — vektörden de sil
 router.delete('/:id/files/:fileId', (req, res) => {
   removeFileFromProject(req.params.id, req.params.fileId);
+  removeFromIndex(req.params.id, req.params.fileId);
   res.json({ success: true });
+});
+
+// Index stats endpoint ekle
+router.get('/:id/stats', (req, res) => {
+  const stats = getIndexStats(req.params.id);
+  res.json({ success: true, stats });
 });
 
 // ─── CHAT SESSIONS ───────────────────────────────────────
@@ -114,20 +133,26 @@ router.post('/sessions/:sessionId/chat', async (req: Request, res: Response) => 
       content: m.content,
     }));
 
-    const { text } = await generateText({
-      model: google('gemini-2.5-flash'),
-      system: systemPrompt,
-      messages: [...messages, { role: 'user', content: question }],
-    });
+    // Şununla değiştir:
+    const { answer, chunksUsed, tokensEstimated } = await chatWithVectorContext(
+      question,
+      session.project_id,
+      history.slice(0, -1).map((m: any) => ({ role: m.role, content: m.content })),
+    );
+    addMessage(req.params.sessionId, 'assistant', answer);
+    if (history.length <= 1) updateSessionTitle(req.params.sessionId, question.substring(0, 50));
 
-    addMessage(req.params.sessionId, 'assistant', text);
+    res.json({
+      success: true,
+      answer,
+      meta: { chunksUsed, tokensEstimated }
+    });
 
     // İlk mesajsa session başlığını güncelle
     if (history.length <= 1) {
       updateSessionTitle(req.params.sessionId, question.substring(0, 50));
     }
 
-    res.json({ success: true, answer: text });
   } catch (error: any) {
     res.status(500).json({ error: error.message });
   }
